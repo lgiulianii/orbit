@@ -1,5 +1,5 @@
 import { Fragment, memo, useEffect, useMemo, useRef, useState } from "react";
-import { Alert, Dimensions, Pressable, Text, View } from "react-native";
+import { Alert, Animated, Dimensions, PanResponder, Platform, Pressable, Text, View } from "react-native";
 import * as Location from "expo-location";
 import MapView, { Circle, Marker, type Region } from "react-native-maps";
 
@@ -8,7 +8,7 @@ import { FilterModal } from "../components/FilterModal";
 import { useClusters } from "../hooks/useClusters";
 import { resetDevice } from "../hooks/useBootstrap";
 import { useAppStore } from "../store/appStore";
-import { mergeOverlappingClusters } from "../utils/mergeClusters";
+import { absorbSmallClusters, mergeOverlappingClusters } from "../utils/mergeClusters";
 
 const DEFAULT_REGION: Region = {
   latitude: 37.3279,
@@ -17,6 +17,15 @@ const DEFAULT_REGION: Region = {
   longitudeDelta: 0.06,
 };
 
+const LEAFLET_LIKE_MAP_STYLE = [
+  { featureType: "poi", stylers: [{ visibility: "off" }] },
+  { featureType: "transit", stylers: [{ visibility: "off" }] },
+  { featureType: "road", elementType: "geometry", stylers: [{ saturation: -20 }, { lightness: 12 }] },
+  { featureType: "landscape", elementType: "geometry", stylers: [{ saturation: -40 }, { lightness: 14 }] },
+  { featureType: "water", elementType: "geometry", stylers: [{ color: "#bcd5ea" }] },
+  { elementType: "labels.text.fill", stylers: [{ color: "#4b5b66" }] },
+] as const;
+
 function formatDeviceCount(n: number): string {
   if (n < 1000) return String(n);
   if (n < 10_000) return `${(n / 1000).toFixed(1).replace(/\.0$/, "")}k`;
@@ -24,42 +33,26 @@ function formatDeviceCount(n: number): string {
   return `${(n / 1_000_000).toFixed(1).replace(/\.0$/, "")}M`;
 }
 
-// Bubble diameter scales as sqrt(count) so the visual *area* is roughly
-// proportional to the number of devices. Range ~36px (2 devices) -> ~140px.
 function bubbleSize(count: number): number {
-  const min = 36;
-  const max = 140;
-  const raw = 24 + Math.sqrt(count) * 8;
-  return Math.round(Math.max(min, Math.min(max, raw)));
+  if (count < 10) return 36;
+  if (count < 100) return 44;
+  return 54;
 }
 
 function bubbleFontSize(size: number): number {
-  if (size >= 90) return 18;
-  if (size >= 60) return 16;
-  if (size >= 45) return 14;
-  return 12;
+  if (size >= 54) return 17;
+  if (size >= 44) return 15;
+  return 13;
 }
 
-// Color tier by device count. Cool -> warm as density grows.
 type Tier = { r: number; g: number; b: number };
 function colorForCount(count: number): Tier {
-  if (count >= 100) return { r: 235, g: 87, b: 87 };   // hot red
-  if (count >= 30)  return { r: 242, g: 153, b: 74 };  // orange
-  if (count >= 10)  return { r: 253, g: 196, b: 62 };  // yellow
-  if (count >= 4)   return { r: 111, g: 207, b: 151 }; // green
-  return { r: 79, g: 183, b: 201 };                    // teal
+  if (count >= 100) return { r: 241, g: 128, b: 23 };
+  if (count >= 10) return { r: 253, g: 156, b: 115 };
+  return { r: 110, g: 204, b: 57 };
 }
 function rgba({ r, g, b }: Tier, a: number): string {
   return `rgba(${r},${g},${b},${a.toFixed(3)})`;
-}
-
-function tint({ r, g, b }: Tier, amount: number): Tier {
-  const t = Math.max(0, Math.min(1, amount));
-  return {
-    r: Math.round(r + (255 - r) * t),
-    g: Math.round(g + (255 - g) * t),
-    b: Math.round(b + (255 - b) * t),
-  };
 }
 
 // Convert one screen pixel to meters at the current viewport. Used to keep
@@ -69,8 +62,7 @@ function metersPerPixel(latitudeDelta: number, windowHeight: number): number {
   return (latitudeDelta * 111_000) / Math.max(windowHeight, 1);
 }
 
-// Static gradient-like blob: layered native circles for Android-stable visuals.
-// No pulse animation, no changing radii, and no custom rounded marker views.
+// Leaflet-style static cluster marker using native circles (Android-safe).
 const ClusterBlob = memo(function ClusterBlob({
   latitude,
   longitude,
@@ -84,44 +76,47 @@ const ClusterBlob = memo(function ClusterBlob({
   cluster_id: string;
   mPerPx: number;
 }) {
+  const [tracks, setTracks] = useState(true);
+
+  useEffect(() => {
+    setTracks(true);
+  }, [cluster_id, count]);
+
+  useEffect(() => {
+    if (!tracks) return;
+    const id = setTimeout(() => setTracks(false), 250);
+    return () => clearTimeout(id);
+  }, [tracks]);
+
   const size = bubbleSize(count);
   const fontSize = bubbleFontSize(size);
   const tier = colorForCount(count);
-  const innerTier = tint(tier, 0.18);
-  const outerRadiusM = (size / 2) * 1.2 * mPerPx;
+  const outerRadiusM = (size / 2) * 1.18 * mPerPx;
   const mainRadiusM = (size / 2) * mPerPx;
-  const coreRadiusM = (size / 2) * 0.58 * mPerPx;
 
   return (
     <Fragment>
       <Circle
         center={{ latitude, longitude }}
         radius={outerRadiusM}
-        fillColor={rgba(tier, 0.24)}
+        fillColor={rgba(tier, 0.45)}
         strokeColor="rgba(0,0,0,0)"
         strokeWidth={0}
       />
       <Circle
         center={{ latitude, longitude }}
         radius={mainRadiusM}
-        fillColor={rgba(tier, 0.88)}
-        strokeColor="#182045"
-        strokeWidth={1.25}
-      />
-      <Circle
-        center={{ latitude, longitude }}
-        radius={coreRadiusM}
-        fillColor={rgba(innerTier, 0.94)}
-        strokeColor="rgba(0,0,0,0)"
-        strokeWidth={0}
+        fillColor={rgba(tier, 0.92)}
+        strokeColor="#ffffff"
+        strokeWidth={2}
       />
       <Marker
         key={`${cluster_id}-${count}`}
         coordinate={{ latitude, longitude }}
         anchor={{ x: 0.5, y: 0.5 }}
         centerOffset={{ x: 0, y: 0 }}
-        tracksViewChanges
-        title={`${count} devices nearby`}
+        tracksViewChanges={tracks}
+        zIndex={1000}
       >
         <View
           collapsable={false}
@@ -138,9 +133,12 @@ const ClusterBlob = memo(function ClusterBlob({
           <Text
             allowFontScaling={false}
             style={{
-              color: "#182045",
+              color: "#ffffff",
               fontWeight: "800",
               fontSize,
+              lineHeight: Platform.OS === "android" ? fontSize + 2 : undefined,
+              textAlign: "center",
+              textAlignVertical: Platform.OS === "android" ? "center" : undefined,
               fontVariant: ["tabular-nums"],
               includeFontPadding: false,
             }}
@@ -150,6 +148,111 @@ const ClusterBlob = memo(function ClusterBlob({
         </View>
       </Marker>
     </Fragment>
+  );
+});
+
+const SlideToStop = memo(function SlideToStop({ onComplete }: { onComplete: () => Promise<void> }) {
+  const [trackWidth, setTrackWidth] = useState(0);
+  const [isSubmitting, setIsSubmitting] = useState(false);
+  const knobSize = 44;
+  const knobX = useRef(new Animated.Value(0)).current;
+  const dragging = useRef(false);
+
+  const maxX = Math.max(trackWidth - knobSize, 0);
+
+  const resetKnob = () => {
+    Animated.spring(knobX, {
+      toValue: 0,
+      useNativeDriver: false,
+      bounciness: 0,
+    }).start();
+  };
+
+  const panResponder = useMemo(
+    () =>
+      PanResponder.create({
+      onStartShouldSetPanResponder: () => !isSubmitting,
+      onMoveShouldSetPanResponder: (_, gesture) => Math.abs(gesture.dx) > 3,
+      onPanResponderGrant: () => {
+        if (isSubmitting) return;
+        dragging.current = true;
+        knobX.stopAnimation();
+      },
+      onPanResponderMove: (_, gesture) => {
+        if (!dragging.current || isSubmitting) return;
+        const next = Math.max(0, Math.min(maxX, gesture.dx));
+        knobX.setValue(next);
+      },
+      onPanResponderRelease: (_, gesture) => {
+        if (isSubmitting) return;
+        dragging.current = false;
+        const threshold = maxX * 0.8;
+        if (gesture.dx >= threshold && maxX > 0) {
+          Animated.timing(knobX, {
+            toValue: maxX,
+            duration: 120,
+            useNativeDriver: false,
+          }).start(async () => {
+            setIsSubmitting(true);
+            try {
+              await onComplete();
+            } finally {
+              setIsSubmitting(false);
+              knobX.setValue(0);
+            }
+          });
+          return;
+        }
+        resetKnob();
+      },
+      onPanResponderTerminate: () => {
+        dragging.current = false;
+        resetKnob();
+      },
+    }),
+    [isSubmitting, maxX, knobX, onComplete],
+  );
+
+  return (
+    <View
+      onLayout={(e) => setTrackWidth(e.nativeEvent.layout.width)}
+      style={{
+        height: 52,
+        borderRadius: 12,
+        backgroundColor: "#F3C341",
+        overflow: "hidden",
+        justifyContent: "center",
+      }}
+    >
+      <Text
+        style={{
+          color: "#182045",
+          fontWeight: "800",
+          textAlign: "center",
+          letterSpacing: 0.2,
+        }}
+      >
+        {isSubmitting ? "Stopping..." : "Slide to Stop Tracking"}
+      </Text>
+      <Animated.View
+        {...panResponder.panHandlers}
+        style={{
+          position: "absolute",
+          left: 4,
+          top: 4,
+          width: knobSize,
+          height: knobSize,
+          borderRadius: knobSize / 2,
+          backgroundColor: "#182045",
+          alignItems: "center",
+          justifyContent: "center",
+          opacity: isSubmitting ? 0.6 : 1,
+          transform: [{ translateX: knobX }],
+        }}
+      >
+        <Text style={{ color: "#FFFFFF", fontWeight: "900", fontSize: 18 }}>›</Text>
+      </Animated.View>
+    </View>
   );
 });
 
@@ -168,11 +271,15 @@ export function MainMapScreen() {
   const renderClusters = useMemo(() => {
     const pxPerDegLon = winW / Math.max(region.longitudeDelta, 1e-6);
     const pxPerDegLat = winH / Math.max(region.latitudeDelta, 1e-6);
-    return mergeOverlappingClusters(clusters, {
+    const merged = mergeOverlappingClusters(clusters, {
       pxPerDegLat,
       pxPerDegLon,
-      radiusForCount: (n) => bubbleSize(n) / 2,
-      paddingPx: 6,
+      maxClusterRadiusPx: 48,
+    });
+    return absorbSmallClusters(merged, {
+      pxPerDegLat,
+      pxPerDegLon,
+      minCount: 10,
     });
   }, [clusters, region.latitudeDelta, region.longitudeDelta, winW, winH]);
 
@@ -227,6 +334,7 @@ export function MainMapScreen() {
         ref={mapRef}
         style={{ flex: 1 }}
         initialRegion={DEFAULT_REGION}
+        customMapStyle={LEAFLET_LIKE_MAP_STYLE as any}
         showsUserLocation={!!hasLocationPermission}
         showsMyLocationButton
         onRegionChangeComplete={setRegion}
@@ -275,13 +383,7 @@ export function MainMapScreen() {
 
       {isTrackingActive ? (
         <View style={{ position: "absolute", left: 16, right: 16, bottom: 24, backgroundColor: "#FFFFFF", borderRadius: 14, padding: 14 }}>
-          <Text style={{ color: "#182045", marginBottom: 10, fontWeight: "700" }}>Tracking active</Text>
-          <Pressable
-            onPress={() => stopTracking("explicit_stop")}
-            style={{ backgroundColor: "#FDC43E", borderRadius: 10, paddingVertical: 12, alignItems: "center" }}
-          >
-            <Text style={{ color: "#182045", fontWeight: "800" }}>Stop Tracking</Text>
-          </Pressable>
+          <SlideToStop onComplete={() => stopTracking("explicit_stop")} />
         </View>
       ) : null}
 
