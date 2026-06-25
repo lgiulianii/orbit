@@ -1,0 +1,21 @@
+{
+  "expo": {
+    "name": "Orbit",
+    "slug": "orbit",
+    "scheme": "orbit",
+    "version": "0.1.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "light",
+    "ios": {
+      "supportsTablet": false,
+      "infoPlist": {
+        "NSLocationWhenInUseUsageDescription": "Orbit needs location access to generate anonymous movement clusters.",
+        "NSLocationAlwaysAndWhenInUseUsageDescription": "Orbit uses location while active to contribute anonymous movement data."
+      }
+    },
+    "plugins": ["expo-location"],
+    "extra": {
+      "apiBaseUrl": "http://127.0.0.1:8000/api/v1"
+    }
+  }
+}
