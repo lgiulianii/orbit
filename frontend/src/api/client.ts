@@ -20,7 +20,17 @@ export async function apiRequest<T>(path: string, options?: RequestInit): Promis
       throw new Error(`API ${response.status}: ${message}`);
     }
 
-    return (await response.json()) as T;
+    // Some endpoints (for example DELETE) return 204 with no body.
+    if (response.status === 204) {
+      return undefined as T;
+    }
+
+    const raw = await response.text();
+    if (!raw) {
+      return undefined as T;
+    }
+
+    return JSON.parse(raw) as T;
   } catch (err) {
     if (err instanceof Error) {
       throw new Error(`Network/API request failed for ${API_BASE}: ${err.message}`);

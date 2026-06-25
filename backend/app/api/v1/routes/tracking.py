@@ -88,6 +88,9 @@ async def upload_points(
     if session.stopped_at is not None:
         raise HTTPException(status_code=409, detail="session already stopped")
 
+    if payload.device_id != session.device_id:
+        raise HTTPException(status_code=409, detail="device_id does not match session")
+
     for point in payload.points:
         source = SourceType.gps
         try:
@@ -97,7 +100,7 @@ async def upload_points(
 
         geo = GeoPoint(
             session_id=session_id,
-            device_id=payload.device_id,
+            device_id=session.device_id,
             recorded_at=point.timestamp,
             latitude=point.latitude,
             longitude=point.longitude,
@@ -109,6 +112,10 @@ async def upload_points(
             source=source,
         )
         db.add(geo)
+
+    device = await db.get(Device, session.device_id)
+    if device:
+        device.last_seen_at = datetime.now(timezone.utc)
 
     await db.commit()
 

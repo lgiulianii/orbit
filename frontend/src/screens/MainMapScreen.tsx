@@ -53,6 +53,15 @@ function rgba({ r, g, b }: Tier, a: number): string {
   return `rgba(${r},${g},${b},${a.toFixed(3)})`;
 }
 
+function tint({ r, g, b }: Tier, amount: number): Tier {
+  const t = Math.max(0, Math.min(1, amount));
+  return {
+    r: Math.round(r + (255 - r) * t),
+    g: Math.round(g + (255 - g) * t),
+    b: Math.round(b + (255 - b) * t),
+  };
+}
+
 // Convert one screen pixel to meters at the current viewport. Used to keep
 // the map-overlay Circle radii pixel-stable as the user zooms.
 function metersPerPixel(latitudeDelta: number, windowHeight: number): number {
@@ -60,47 +69,9 @@ function metersPerPixel(latitudeDelta: number, windowHeight: number): number {
   return (latitudeDelta * 111_000) / Math.max(windowHeight, 1);
 }
 
-// Bubble = three primitives, NOT a custom-View marker (Android snapshot of a
-// borderRadius View clips slices off the circle — "quarter-sphere" glitch).
-//   1. <Circle> halo  — animated expanding ring fading to transparent (pulse)
-//   2. <Circle> disc  — solid colored body, color tier by count
-//   3. <Marker> text  — count label on transparent background, no borderRadius
-// All three render via the native map renderer, no bitmap snapshot of
-// rounded views = no Android clipping artifact.
-//
-// Split into two components so the pulse tick (~16 FPS) only re-renders the
-// halo Circles. The static body (disc + text) is memoized and skips renders
-// unless its own props change — critical for perf with many clusters.
-
-const ClusterHalo = memo(function ClusterHalo({
-  latitude,
-  longitude,
-  count,
-  pulse,
-  mPerPx,
-}: {
-  latitude: number;
-  longitude: number;
-  count: number;
-  pulse: number;
-  mPerPx: number;
-}) {
-  const tier = colorForCount(count);
-  const discRadiusM = (bubbleSize(count) / 2) * mPerPx;
-  const haloRadiusM = discRadiusM * (1 + pulse * 0.7);
-  const haloAlpha = 0.45 * (1 - pulse);
-  return (
-    <Circle
-      center={{ latitude, longitude }}
-      radius={haloRadiusM}
-      fillColor={rgba(tier, haloAlpha)}
-      strokeColor="rgba(0,0,0,0)"
-      strokeWidth={0}
-    />
-  );
-});
-
-const ClusterBody = memo(function ClusterBody({
+// Static gradient-like blob: layered native circles for Android-stable visuals.
+// No pulse animation, no changing radii, and no custom rounded marker views.
+const ClusterBlob = memo(function ClusterBlob({
   latitude,
   longitude,
   count,
@@ -113,49 +84,43 @@ const ClusterBody = memo(function ClusterBody({
   cluster_id: string;
   mPerPx: number;
 }) {
-  // tracksViewChanges starts true so the marker snapshots the <Text> once
-  // layout settles — on Android, leaving it false from mount means the
-  // bitmap is captured before children are laid out, so the count label
-  // never appears. We flip it off shortly after to stop wasteful re-snaps.
-  //
-  // CRITICAL: re-arm tracks whenever the displayed count changes. The
-  // cluster merger reuses cluster_id of the first item but rewrites
-  // device_count to the sum, so the same React instance can suddenly
-  // carry a totally different number. Without re-arming, the cached
-  // bitmap keeps showing the stale count (Android "wrong number" /
-  // iOS "empty circle").
-  const [tracks, setTracks] = useState(true);
-
-  useEffect(() => {
-    setTracks(true);
-  }, [count]);
-
-  useEffect(() => {
-    if (!tracks) return;
-    const id = setTimeout(() => setTracks(false), 700);
-    return () => clearTimeout(id);
-  }, [tracks]);
-
   const size = bubbleSize(count);
   const fontSize = bubbleFontSize(size);
   const tier = colorForCount(count);
-  const discRadiusM = (size / 2) * mPerPx;
+  const innerTier = tint(tier, 0.18);
+  const outerRadiusM = (size / 2) * 1.2 * mPerPx;
+  const mainRadiusM = (size / 2) * mPerPx;
+  const coreRadiusM = (size / 2) * 0.58 * mPerPx;
 
   return (
     <Fragment>
       <Circle
         center={{ latitude, longitude }}
-        radius={discRadiusM}
-        fillColor={rgba(tier, 0.92)}
+        radius={outerRadiusM}
+        fillColor={rgba(tier, 0.24)}
+        strokeColor="rgba(0,0,0,0)"
+        strokeWidth={0}
+      />
+      <Circle
+        center={{ latitude, longitude }}
+        radius={mainRadiusM}
+        fillColor={rgba(tier, 0.88)}
         strokeColor="#182045"
-        strokeWidth={1.5}
+        strokeWidth={1.25}
+      />
+      <Circle
+        center={{ latitude, longitude }}
+        radius={coreRadiusM}
+        fillColor={rgba(innerTier, 0.94)}
+        strokeColor="rgba(0,0,0,0)"
+        strokeWidth={0}
       />
       <Marker
-        key={cluster_id}
+        key={`${cluster_id}-${count}`}
         coordinate={{ latitude, longitude }}
         anchor={{ x: 0.5, y: 0.5 }}
         centerOffset={{ x: 0, y: 0 }}
-        tracksViewChanges={tracks}
+        tracksViewChanges
         title={`${count} devices nearby`}
       >
         <View
@@ -178,9 +143,6 @@ const ClusterBody = memo(function ClusterBody({
               fontSize,
               fontVariant: ["tabular-nums"],
               includeFontPadding: false,
-              textShadowColor: "rgba(255,255,255,0.55)",
-              textShadowOffset: { width: 0, height: 0 },
-              textShadowRadius: 2,
             }}
           >
             {formatDeviceCount(count)}
@@ -195,21 +157,10 @@ export function MainMapScreen() {
   const [filtersOpen, setFiltersOpen] = useState(false);
   const [region, setRegion] = useState<Region>(DEFAULT_REGION);
   const [hasLocationPermission, setHasLocationPermission] = useState<boolean | null>(null);
-  const [pulse, setPulse] = useState(0);
   const mapRef = useRef<MapView | null>(null);
 
   const isTrackingActive = useAppStore((s) => s.isTrackingActive);
   const { clusters } = useClusters(region);
-
-  // One shared pulse driver for every halo on screen. ~16 FPS sawtooth over
-  // 900 ms gives a snappy ripple without hammering the bridge.
-  useEffect(() => {
-    const start = Date.now();
-    const id = setInterval(() => {
-      setPulse(((Date.now() - start) / 900) % 1);
-    }, 60);
-    return () => clearInterval(id);
-  }, []);
 
   const { width: winW, height: winH } = Dimensions.get("window");
   const mPerPx = metersPerPixel(region.latitudeDelta, winH);
@@ -223,8 +174,7 @@ export function MainMapScreen() {
       radiusForCount: (n) => bubbleSize(n) / 2,
       paddingPx: 6,
     });
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [clusters, region.latitudeDelta, region.longitudeDelta]);
+  }, [clusters, region.latitudeDelta, region.longitudeDelta, winW, winH]);
 
   useEffect(() => {
     (async () => {
@@ -282,22 +232,12 @@ export function MainMapScreen() {
         onRegionChangeComplete={setRegion}
       >
         {renderClusters.map((c) => (
-          <ClusterBody
-            key={`b-${c.cluster_id}`}
+          <ClusterBlob
+            key={`blob-${c.cluster_id}`}
             cluster_id={c.cluster_id}
             latitude={c.latitude}
             longitude={c.longitude}
             count={c.device_count}
-            mPerPx={mPerPx}
-          />
-        ))}
-        {renderClusters.map((c) => (
-          <ClusterHalo
-            key={`h-${c.cluster_id}`}
-            latitude={c.latitude}
-            longitude={c.longitude}
-            count={c.device_count}
-            pulse={pulse}
             mPerPx={mPerPx}
           />
         ))}

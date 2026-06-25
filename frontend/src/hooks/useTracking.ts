@@ -4,18 +4,33 @@ import { AppState } from "react-native";
 import { apiRequest } from "../api/client";
 import { useAppStore } from "../store/appStore";
 
+const TRACK_SAMPLE_INTERVAL_MS = 10000;
+const FLUSH_INTERVAL_MS = 10000;
+const BATCH_FLUSH_THRESHOLD = 10;
+
 let subscription: Location.LocationSubscription | null = null;
 let appStateSubscription: { remove: () => void } | null = null;
+let flushInterval: ReturnType<typeof setInterval> | null = null;
+let isFlushing = false;
 let pendingPoints: any[] = [];
 
 async function flushPoints(sessionId: string, deviceId: string) {
-  if (pendingPoints.length === 0) return;
-  const points = pendingPoints;
-  pendingPoints = [];
-  await apiRequest(`/tracking/sessions/${sessionId}/points:batch`, {
-    method: "POST",
-    body: JSON.stringify({ device_id: deviceId, points }),
-  });
+  if (pendingPoints.length === 0 || isFlushing) return;
+
+  const points = pendingPoints.splice(0, pendingPoints.length);
+  isFlushing = true;
+  try {
+    await apiRequest(`/tracking/sessions/${sessionId}/points:batch`, {
+      method: "POST",
+      body: JSON.stringify({ device_id: deviceId, points }),
+    });
+  } catch (err) {
+    // Keep unsent points for retry on the next flush tick.
+    pendingPoints = points.concat(pendingPoints);
+    throw err;
+  } finally {
+    isFlushing = false;
+  }
 }
 
 export async function startTracking(moodId: number) {
@@ -37,9 +52,9 @@ export async function startTracking(moodId: number) {
 
   subscription = await Location.watchPositionAsync(
     {
-      accuracy: Location.Accuracy.Balanced,
-      timeInterval: 15000,
-      distanceInterval: 15,
+      accuracy: Location.Accuracy.High,
+      timeInterval: TRACK_SAMPLE_INTERVAL_MS,
+      distanceInterval: 0,
     },
     async (position) => {
       pendingPoints.push({
@@ -53,8 +68,12 @@ export async function startTracking(moodId: number) {
         source: "gps",
       });
 
-      if (pendingPoints.length >= 20) {
-        await flushPoints(started.session_id, deviceId);
+      if (pendingPoints.length >= BATCH_FLUSH_THRESHOLD) {
+        try {
+          await flushPoints(started.session_id, deviceId);
+        } catch (err) {
+          console.warn("[orbit] points flush failed", err);
+        }
       }
     },
   );
@@ -65,11 +84,19 @@ export async function startTracking(moodId: number) {
     }
   });
 
-  setInterval(async () => {
-    const { activeSessionId, isTrackingActive } = useAppStore.getState();
-    if (!isTrackingActive || !activeSessionId || !deviceId) return;
-    await flushPoints(activeSessionId, deviceId);
-  }, 30000);
+  if (flushInterval) {
+    clearInterval(flushInterval);
+  }
+
+  flushInterval = setInterval(async () => {
+    const { activeSessionId, isTrackingActive, deviceId: liveDeviceId } = useAppStore.getState();
+    if (!isTrackingActive || !activeSessionId || !liveDeviceId) return;
+    try {
+      await flushPoints(activeSessionId, liveDeviceId);
+    } catch (err) {
+      console.warn("[orbit] points periodic flush failed", err);
+    }
+  }, FLUSH_INTERVAL_MS);
 }
 
 export async function stopTracking(reason: "explicit_stop" | "app_closed" | "app_terminated" | "app_background") {
@@ -86,6 +113,10 @@ export async function stopTracking(reason: "explicit_stop" | "app_closed" | "app
   subscription = null;
   appStateSubscription?.remove();
   appStateSubscription = null;
+  if (flushInterval) {
+    clearInterval(flushInterval);
+    flushInterval = null;
+  }
   pendingPoints = [];
 
   setTrackingState(false, null);

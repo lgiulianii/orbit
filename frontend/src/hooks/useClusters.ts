@@ -45,6 +45,7 @@ export function useClusters(region: Region | null) {
   const [clusters, setClusters] = useState<ClusterDto[]>([]);
   const [loading, setLoading] = useState(false);
   const lastFiltersKey = useRef<string>("");
+  const latestRequestId = useRef(0);
 
   const filtersKey = JSON.stringify({
     mood_ids,
@@ -57,6 +58,7 @@ export function useClusters(region: Region | null) {
 
   const fetchClusters = useCallback(async () => {
     if (!region) return;
+    const requestId = ++latestRequestId.current;
     const bbox = regionToBbox(region);
     const zoom = approxZoom(region);
     const body: ClusterFilters & typeof bbox & { zoom: number } = {
@@ -75,11 +77,17 @@ export function useClusters(region: Region | null) {
         method: "POST",
         body: JSON.stringify(body),
       });
-      setClusters(res.clusters ?? []);
+      if (requestId === latestRequestId.current) {
+        setClusters(res.clusters ?? []);
+      }
     } catch (err) {
-      console.warn("[orbit] clusters fetch failed", err);
+      if (requestId === latestRequestId.current) {
+        console.warn("[orbit] clusters fetch failed", err);
+      }
     } finally {
-      setLoading(false);
+      if (requestId === latestRequestId.current) {
+        setLoading(false);
+      }
     }
   }, [region, filtersKey]); // eslint-disable-line react-hooks/exhaustive-deps
 

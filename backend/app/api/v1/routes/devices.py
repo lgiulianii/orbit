@@ -28,9 +28,17 @@ router = APIRouter()
 
 @router.post("", response_model=DeviceResponse)
 async def create_device(payload: DeviceCreateRequest, db: AsyncSession = Depends(get_db)) -> DeviceResponse:
+    try:
+        platform = Platform(payload.platform)
+    except ValueError:
+        platform = Platform.unknown
+
     stmt = select(Device).where(Device.installation_id == payload.installation_id)
     existing = (await db.execute(stmt)).scalar_one_or_none()
     if existing:
+        existing.platform = platform
+        existing.app_version = payload.app_version
+        existing.is_active = True
         existing.last_seen_at = datetime.now(timezone.utc)
         await db.commit()
         return DeviceResponse(
@@ -41,11 +49,6 @@ async def create_device(payload: DeviceCreateRequest, db: AsyncSession = Depends
             onboarding_completed=existing.onboarding_completed_at is not None,
             created_at=existing.created_at,
         )
-
-    try:
-        platform = Platform(payload.platform)
-    except ValueError:
-        platform = Platform.unknown
 
     device = Device(
         installation_id=payload.installation_id,

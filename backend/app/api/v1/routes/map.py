@@ -48,20 +48,30 @@ async def clusters(payload: ClusterRequest, db: AsyncSession = Depends(get_db)) 
 
     sql = text(
         """
-        WITH scoped_points AS (
-          SELECT DISTINCT gp.device_id,
-                 gp.geom::geometry AS geom
-          FROM geo_points gp
-          JOIN tracking_sessions ts ON ts.id = gp.session_id
-          JOIN onboarding_profiles op ON op.device_id = gp.device_id
+                WITH latest_points AS (
+                    SELECT gp.device_id,
+                                 gp.session_id,
+                                 gp.geom::geometry AS geom,
+                                 ROW_NUMBER() OVER (
+                                     PARTITION BY gp.device_id
+                                     ORDER BY gp.recorded_at DESC, gp.id DESC
+                                 ) AS rn
+                    FROM geo_points gp
+                    WHERE gp.recorded_at >= NOW() - (:minutes || ' minutes')::interval
+                        AND ST_Intersects(
+                                    gp.geom::geometry,
+                                    ST_MakeEnvelope(:min_lon, :min_lat, :max_lon, :max_lat, 4326)
+                                )
+                ), scoped_points AS (
+                    SELECT DISTINCT lp.device_id,
+                                 lp.geom
+                    FROM latest_points lp
+                    JOIN tracking_sessions ts ON ts.id = lp.session_id
+                    JOIN onboarding_profiles op ON op.device_id = lp.device_id
           LEFT JOIN onboarding_profile_interests opi ON opi.profile_id = op.id
           LEFT JOIN onboarding_profile_music opm ON opm.profile_id = op.id
           LEFT JOIN onboarding_profile_aesthetics opa ON opa.profile_id = op.id
-          WHERE gp.recorded_at >= NOW() - (:minutes || ' minutes')::interval
-            AND ST_Intersects(
-                  gp.geom::geometry,
-                  ST_MakeEnvelope(:min_lon, :min_lat, :max_lon, :max_lat, 4326)
-                )
+                    WHERE lp.rn = 1
             AND (:mood_ids_len = 0 OR ts.mood_id = ANY(:mood_ids))
             AND (:age_len = 0 OR op.age_band_id = ANY(:age_ids))
             AND (:stage_len = 0 OR op.life_stage_id = ANY(:stage_ids))
@@ -111,15 +121,22 @@ async def clusters(payload: ClusterRequest, db: AsyncSession = Depends(get_db)) 
 
     rows = (await db.execute(sql, params)).mappings().all()
 
-    clusters = [
-        ClusterItem(
-            cluster_id=f"cluster-{idx}",
-            latitude=float(r["latitude"]),
-            longitude=float(r["longitude"]),
-            device_count=int(r["device_count"]),
+    clusters = []
+    for r in rows:
+        lat = float(r["latitude"])
+        lon = float(r["longitude"])
+        count = int(r["device_count"])
+        # Deterministic spatial id prevents marker key reuse glitches when the
+        # ordered result set changes during zoom/pan.
+        cluster_id = f"c-{lat:.6f}-{lon:.6f}-{count}"
+        clusters.append(
+            ClusterItem(
+                cluster_id=cluster_id,
+                latitude=lat,
+                longitude=lon,
+                device_count=count,
+            )
         )
-        for idx, r in enumerate(rows)
-    ]
     return ClusterResponse(clusters=clusters)
 
 

@@ -39,13 +39,15 @@ export function mergeOverlappingClusters(
         const rb = radiusForCount(b.device_count);
         if (dist < ra + rb + paddingPx) {
           const total = a.device_count + b.device_count;
+          const mergedLat =
+            (a.latitude * a.device_count + b.latitude * b.device_count) / total;
+          const mergedLon =
+            (a.longitude * a.device_count + b.longitude * b.device_count) / total;
           arr[i] = {
-            cluster_id: a.cluster_id,
+            cluster_id: `m-${mergedLat.toFixed(5)}-${mergedLon.toFixed(5)}-${total}`,
             device_count: total,
-            latitude:
-              (a.latitude * a.device_count + b.latitude * b.device_count) / total,
-            longitude:
-              (a.longitude * a.device_count + b.longitude * b.device_count) / total,
+            latitude: mergedLat,
+            longitude: mergedLon,
           };
           arr.splice(j, 1);
           merged = true;
