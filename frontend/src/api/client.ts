@@ -5,7 +5,8 @@ export async function apiRequest<T>(path: string, options?: RequestInit): Promis
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), DEFAULT_TIMEOUT_MS);
   try {
-    const response = await fetch(`${API_BASE}${path}`, {
+    const url = `${API_BASE}${path}`;
+    const response = await fetch(url, {
       headers: {
         "Content-Type": "application/json",
         ...(options?.headers || {}),
@@ -20,6 +21,11 @@ export async function apiRequest<T>(path: string, options?: RequestInit): Promis
     }
 
     return (await response.json()) as T;
+  } catch (err) {
+    if (err instanceof Error) {
+      throw new Error(`Network/API request failed for ${API_BASE}: ${err.message}`);
+    }
+    throw err;
   } finally {
     clearTimeout(timer);
   }
